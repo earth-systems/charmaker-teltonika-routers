@@ -1,5 +1,5 @@
 #!/bin/sh
-# Paste this entire file into its own RMS Command task.
+# RMS download-and-run: pass the optional auth key in TS_AUTH_KEY.
 set -eu
 umask 077
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -94,3 +94,277 @@ if [ ! -c /dev/net/tun ]; then
 fi
 if [ "$#" -gt 0 ]; then
     timeout 60 opkg update && timeout 90 opkg install "$@" ||
+        die "Could not install required RutOS dependencies: $*"
+    modprobe tun 2>/dev/null || :
+fi
+[ -c /dev/net/tun ] || die "The kernel TUN device is unavailable."
+[ -s /etc/ssl/certs/ca-certificates.crt ] || [ -s /etc/ssl/cert.pem ] ||
+    die "The TLS CA bundle is unavailable."
+
+# RMS can reconnect while RutOS is still restoring packages.
+deadline=$(( $(date +%s) + 120 ))
+while :; do
+    row=
+    if reply=$(timeout 20 /sbin/api GET /package_manager/all_packages/status); then
+        row=$(jsonfilter -s "$reply" -e '@.data[@.tlt_name="Tailscale"]' || :)
+    fi
+    status=$(jsonfilter -s "$row" -e '@.type_str' 2>/dev/null || :)
+    case "$status" in AVAILABLE|INSTALLED) break;; ERRORED|PENDING_ERRORED) die "Package Manager reports $status.";; esac
+    [ "$(date +%s)" -lt "$deadline" ] || die "Tailscale package unavailable or still busy after 120 seconds."
+    sleep 5
+done
+pkg=$(jsonfilter -s "$row" -e '@.package')
+case "$pkg" in ''|*[!a-zA-Z0-9_.-]*) die "Invalid package ID.";; esac
+status=$(jsonfilter -s "$row" -e '@.type_str')
+case "$status" in
+    AVAILABLE) action=install_package ;;
+    INSTALLED) action=
+        [ "$(jsonfilter -s "$row" -e '@.upgrade')" != true ] || action=update_package ;;
+    *) die "Package Manager reports $status. Check the package task in RMS." ;;
+esac
+
+# Move only the init script used by the old RMS deployment. Keep it for recovery.
+backup=/etc/tailscale-rms-legacy.init
+legacy_marker=adyanth/openwrt-tailscale-enabler
+native_init_ok() {
+    [ -s "$1" ] && grep -q 'tailscaled' "$1" &&
+        ! grep -q "$legacy_marker" "$1" && sh -n "$1"
+}
+# Recover just the init script, leaving package settings and state files in place.
+stage_mixed_init() {
+    native_init=/usr/local/etc/init.d/tailscale
+    if [ -x "$native_init" ] && native_init_ok "$native_init"; then
+        ln -s "$native_init" "$lock/native-init"
+        return
+    fi
+    installed=$(opkg status tailscale | awk '/^Version: / {print $2; exit}')
+    [ -n "$installed" ] || die "Cannot identify installed tailscale package version."
+    mkdir "$lock/pkg"
+    (
+        cd "$lock/pkg"
+        timeout 60 opkg update && timeout 90 opkg download tailscale ||
+            die "Cannot download a matching firmware-feed package."
+        set -- tailscale_*.ipk
+        [ "$#" -eq 1 ] && [ -s "$1" ] || die "Expected one Tailscale IPK."
+        tar -xzOf "$1" ./control.tar.gz > control.tgz
+        tar -xzOf control.tgz ./control > control
+        grep -Fxq "Package: tailscale" control && grep -Fxq "Version: $installed" control ||
+            die "Downloaded package differs from the installed version ($installed)."
+        tar -xzOf "$1" ./data.tar.gz > data.tgz
+        tar -xzOf data.tgz ./etc/init.d/tailscale > "$lock/native-init"
+        native_init_ok "$lock/native-init" || die "Package contains no usable native Tailscale init script."
+        chmod 755 "$lock/native-init"
+    )
+}
+restore_mixed_init() {
+    echo "Restoring previous Tailscale startup script."
+    if [ "$switched" = 1 ]; then
+        timeout 20 "$init" stop || :
+        cp -p "$lock/previous" "$destination.rms-restore" &&
+            mv -f "$destination.rms-restore" "$destination" || return 1
+    fi
+    if [ "$was_enabled" = 1 ]; then "$init" enable || return 1; else "$init" disable || :; fi
+    if [ "$was_running" = 1 ]; then timeout 20 "$init" start || return 1; fi
+}
+repair_mixed_init() {
+    stage_mixed_init
+    destination=$init
+    if [ -L "$init" ]; then
+        destination=$(readlink -f "$init")
+        case "$destination" in /usr/local/etc/init.d/tailscale) ;; *) die "Unexpected legacy init symlink: $destination";; esac
+    fi
+    # Keep a persistent copy too, in case recovery itself fails.
+    cp -pL "$init" "$lock/previous"
+    cp -p "$lock/previous" "$backup"
+    was_enabled=0; was_running=0; switched=0
+    "$init" enabled && was_enabled=1
+    timeout 5 "$init" status >/dev/null 2>&1 && was_running=1
+    repairing=1
+    timeout 20 "$init" stop
+    "$init" disable
+    cp -Pp "$lock/native-init" "$destination.rms-new"
+    mv -f "$destination.rms-new" "$destination"
+    switched=1
+    echo "Recovered the native Tailscale startup script."
+}
+if [ -f "$init" ] && grep -q "$legacy_marker" "$init"; then
+    if [ -z "$action" ]; then
+        repair_mixed_init
+    else
+        timeout 20 "$init" stop
+        "$init" disable
+        mv "$init" "$backup"
+    fi
+fi
+if [ -n "$action" ]; then
+    echo "RutOS $action: $pkg"
+    # Restore the old service if installation fails before the native init is in place.
+    if ! (api_call 300 POST "/package_manager/actions/$action" "{\"data\":{\"package\":\"$pkg\"}}"); then
+        if [ -f "$backup" ] && [ ! -e "$init" ]; then
+            mv "$backup" "$init"; "$init" enable; timeout 20 "$init" start
+        fi
+        die "Package operation failed. Check RutOS Package Manager before retrying."
+    fi
+fi
+[ -x "$init" ] && uci -q get tailscale.settings >/dev/null || die "Native Tailscale service missing."
+# The legacy binaries live in /usr/bin. Use the packaged CLI explicitly.
+cli=/usr/sbin/tailscale
+[ -x "$cli" ] || cli=/usr/local/usr/sbin/tailscale
+[ -x "$cli" ] && [ -x "${cli%/*}/tailscaled" ] || die "Packaged client or daemon missing."
+
+state=$(uci -q get tailscale.settings.state_file || echo /etc/tailscale/tailscaled.state)
+case "$state" in /etc/*) ;; *) die "Unexpected Tailscale state location: $state";; esac
+if [ -s "$old" ] && [ ! -s "$state" ]; then
+    if [ ! -d "${state%/*}" ]; then
+        mkdir -p "${state%/*}"
+        if id tailscale >/dev/null 2>&1; then chown tailscale "${state%/*}"; fi
+    fi
+    cp "$old" "$state.rms-new"
+    chmod 600 "$state.rms-new"
+    if id tailscale >/dev/null 2>&1; then chown tailscale "$state.rms-new"; fi
+    mv "$state.rms-new" "$state"
+fi
+echo "Enabling Tailscale and advertising $route"
+# Avoid restarting a healthy router on every RMS run. Preserve other native routes.
+configured=$(uci -q get tailscale.settings.advert_routes || :)
+changed=0
+case " $configured " in
+    *" $route "*) ;;
+    *) uci add_list "tailscale.settings.advert_routes=$route"; changed=1 ;;
+esac
+if [ "$(uci -q get tailscale.settings.enabled || :)" != 1 ]; then
+    uci set tailscale.settings.enabled=1
+    changed=1
+fi
+"$init" enable
+if [ "$changed" = 1 ]; then
+    uci commit tailscale
+    timeout 30 "$init" restart
+elif ! timeout 5 "$init" status >/dev/null; then
+    timeout 30 "$init" start
+fi
+"$init" enabled && [ "$(uci -q get tailscale.settings.enabled)" = 1 ] ||
+    die "Tailscale is not enabled at boot."
+backend() { timeout 3 "$cli" status --json 2>/dev/null | jsonfilter -e '@.BackendState'; }
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    mode=$(backend || true)
+    case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) break;; esac
+    sleep 2
+done
+case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) ;; *) die "Daemon unavailable: ${mode:-unknown}";; esac
+repairing=0  # Native service is enabled and its daemon responds.
+# Reuse a zone that already covers tailscale0, including through a logical interface.
+ensure_zone() {
+    named=
+    zones=$(uci show firewall | sed -n 's/^\(firewall\.[^.]*\)=zone$/\1/p')
+    [ -n "$zones" ] || die "Cannot read any firewall zones."
+    for z in $zones; do
+        enabled=$(uci -q get "$z.enabled" || echo 1)
+        if [ "$(uci -q get "$z.name" || :)" = tailscale ]; then
+            case "$enabled" in 0|off|false) die "The existing Tailscale firewall zone is disabled." ;; esac
+            named=$z
+        fi
+        case "$enabled" in 0|off|false) continue ;; esac
+        for dev in $(uci -q get "$z.device" || :); do
+            case "$dev" in tailscale0|tailscale+) return 0 ;; esac
+        done
+        for net in $(uci -q get "$z.network" || :); do
+            dev=$(uci -q get "network.$net.device" || uci -q get "network.$net.ifname" || :)
+            [ "$dev" != tailscale0 ] || return 0
+        done
+    done
+    [ -z "$(uci changes firewall)" ] || die "Apply pending firewall changes before adding the Tailscale interface."
+    if [ -z "$named" ]; then
+        named=firewall.$(uci add firewall zone)
+        uci set "$named.name=tailscale"
+        uci set "$named.input=ACCEPT"
+        uci set "$named.output=REJECT"
+        uci set "$named.forward=REJECT"
+    fi
+    uci add_list "$named.device=tailscale0"
+    uci commit firewall
+    timeout 30 /etc/init.d/firewall reload || die "Firewall reload failed."
+}
+ensure_zone
+
+# Remove installer remnants from the supplied RMS and manual deployment scripts.
+rm -f /tailscale.tgz /tailscaleinstall.sh /char-setup.sh /tmp/tailscale.tgz \
+    /tmp/tailscaleinstall.sh /tmp/char-setup.sh /tmp/tailscalefirewall.sh /tmp/ts_temp_file
+for step in 0_upload 1_cleanup 2_installtailscale 3_initscript 4_updatepackages \
+            5_firewall 6_services 7_tailscaleup 7_tailscaleup_noauth 8_finalcleanup; do
+    rm -f "/tmp/$step.sh"
+done
+for dir in /tmp/tailscale_[0-9]*_arm /tmp/tailscale_[0-9]*_arm64; do
+    if [ ! -L "$dir" ] && [ -f "$dir/tailscale" ] && [ -f "$dir/tailscaled" ]; then
+        rm -rf "$dir"
+    fi
+done
+set --
+wait_seconds=60
+case "$mode" in
+    NeedsMachineAuth) die "Approve this router in Tailscale, then rerun." ;;
+    NeedsLogin)
+        # A blank or unsubstituted RMS variable requests browser sign-in.
+        auth_key='__TAILSCALE_AUTH_KEY__'
+        auth_key=${TS_AUTH_KEY-"$auth_key"}
+        case "$auth_key" in
+            ''|'__TAILSCALE_'AUTH_KEY__|'{TAILSCALE_'AUTH_KEY'}') wait_seconds=15 ;;
+            tskey-auth-?*)
+                printf '%s' "$auth_key" > "$lock/auth-key"
+                set -- "--auth-key=file:$lock/auth-key" ;;
+            *) die "Invalid Tailscale auth key. Leave it blank for browser sign-in." ;;
+        esac
+        unset auth_key ;;
+    Running|Stopped) ;;
+esac
+routes=$(uci -q get tailscale.settings.advert_routes | tr ' ' ',')
+[ -n "$routes" ] || die "The LAN route was not saved."
+result=0
+output=$(timeout "$((wait_seconds + 5))" "$cli" up --timeout="${wait_seconds}s" "$@" \
+    --advertise-routes="$routes" --accept-dns=false --advertise-tags=tag:char-routers 2>&1) || result=$?
+if [ "$result" -ne 0 ]; then
+    if [ "$wait_seconds" -eq 15 ] && [ "$(backend)" = NeedsLogin ]; then
+        url=$(timeout 3 "$cli" status --json | jsonfilter -e '@.AuthURL') || url=
+        [ -n "$url" ] || url=$(printf '%s\n' "$output" | awk '$1 ~ /^https:\/\/login[.]tailscale[.]com\/a\// {print $1; exit}')
+        case "$url" in
+            https://login.tailscale.com/a/?*)
+                printf 'SIGN-IN REQUIRED: %s\nOpen this link, sign in, then rerun this RMS task to verify.\n' "$url"
+                outcome=2; exit 2 ;;
+        esac
+    fi
+    if [ "$#" -gt 0 ]; then die "Auth-key enrolment failed ($result). Check key validity and tag authorisation."; fi
+    die "Tailscale up failed ($result): $output"
+fi
+[ "$(backend)" = Running ] || die "Tailscale is not running."
+address=$(timeout 5 "$cli" ip -4)
+printf '%s\n' "$address" | awk -F. '
+    NF == 4 && $1 == 100 && $2 ~ /^[0-9]+$/ && $2 >= 64 && $2 <= 127 &&
+    $3 ~ /^[0-9]+$/ && $3 <= 255 && $4 ~ /^[0-9]+$/ && $4 <= 255 { valid=1 }
+    END { exit !valid }' || die "Expected a Charmaker Tailscale IPv4 address (100.64.0.0/10)."
+ip link show dev tailscale0 >/dev/null || die "The tailscale0 interface is missing."
+[ -s "$state" ] || die "The native daemon has not saved its identity at $state."
+# Include the identity in future RutOS upgrades performed with Keep settings.
+keep=/etc/sysupgrade.conf
+if ! grep -Fqx "$state" "$keep" 2>/dev/null; then
+    printf '\n%s\n' "$state" >> "$keep"
+fi
+# Remove old standalone binaries only after verifying the packaged service is online.
+for name in tailscale tailscaled; do
+    legacy=/usr/bin/$name
+    [ -f "$legacy" ] && [ ! -L "$legacy" ] || continue
+    native=${cli%/*}/$name
+    [ -x "$native" ] && [ ! "$legacy" -ef "$native" ] || continue
+    manifests=0; owned=0
+    for list in /usr/lib/opkg/info/*.list /usr/local/usr/lib/opkg/info/*.list; do
+        [ -f "$list" ] || continue
+        manifests=1
+        if grep -Fqx "$legacy" "$list"; then owned=1; break; else
+            [ "$?" -eq 1 ] || die "Cannot check package ownership of $legacy."
+        fi
+    done
+    if [ "$manifests:$owned" = 1:0 ]; then rm -f "$legacy"; fi
+done
+rm -f "$backup"
+echo "OK: Tailscale $address, advertising $routes, tag:char-routers, tailnet DNS off."
+save_plan complete
+outcome=0
