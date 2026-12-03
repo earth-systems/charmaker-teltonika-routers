@@ -40,13 +40,13 @@ done
 if [ -s "$lock/pkgs" ]; then
     echo "Removing installed packages:"
     cat "$lock/pkgs"
-    # Remove UI/API dependants first. Never force removal of dependencies.
-    for group in addons core; do
-        while read -r pkg; do
-            case "$group/$pkg" in addons/tailscale|addons/tailscaled) continue ;; core/tailscale|core/tailscaled|addons/*) ;; *) continue ;; esac
-            opkg remove "$pkg"
-        done < "$lock/pkgs"
-    done
+    # Submit one transaction so the solver can remove dependent packages together.
+    set --
+    while IFS= read -r pkg; do
+        case " $* " in *" $pkg "*) continue ;; esac
+        set -- "$@" "$pkg"
+    done < "$lock/pkgs"
+    opkg remove "$@"
 fi
 inventory
 [ ! -s "$lock/pkgs" ] || fail "Tailscale packages remain installed."
