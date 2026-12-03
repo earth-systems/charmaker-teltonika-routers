@@ -1,25 +1,82 @@
 #!/bin/sh
-# Removes the old Tailscale binaries and IF the new RutOS Tailscale package exists, quits.
-# Only removes the old Tailscale binaries from original installs.
-
+# Standalone RMS command for legacy RUTX deployments.
 set -eu
 umask 077
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
 lock=/tmp/rms-tailscale.lock
 mkdir "$lock" || fail "Another Tailscale task is running or its lock remains."
-trap 'rm -f "$lock/files"; rmdir "$lock"' EXIT
+trap 'rm -rf "$lock/pkg"; rm -f "$lock/native-init" "$lock/files"; rmdir "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
+
+init=/etc/init.d/tailscale
+marker=adyanth/openwrt-tailscale-enabler
+# Some RutOS BusyBox builds omit the timeout applet.
+if ! command -v timeout >/dev/null; then
+    timeout() (
+        limit=$1; shift
+        "$@" & job=$!
+        (sleep "$limit"; kill -TERM "$job" 2>/dev/null; sleep 2; kill -KILL "$job" 2>/dev/null) </dev/null >/dev/null 2>&1 & timer=$!
+        result=0; wait "$job" || result=$?
+        kill "$timer" 2>/dev/null || :
+        exit "$result"
+    )
+fi
+native_init_ok() {
+    [ -s "$1" ] && grep -q 'tailscaled' "$1" &&
+        ! grep -q "$marker" "$1" && sh -n "$1"
+}
+# Recover just the init script, leaving package settings and state files in place.
+stage_mixed_init() {
+    native_init=/usr/local/etc/init.d/tailscale
+    if [ -x "$native_init" ] && native_init_ok "$native_init"; then
+        cp -pL "$native_init" "$lock/native-init"
+        return
+    fi
+    installed=$(opkg status tailscale | awk '/^Version: / {print $2; exit}')
+    [ -n "$installed" ] || fail "Cannot identify installed tailscale package version."
+    mkdir "$lock/pkg"
+    (
+        cd "$lock/pkg"
+        timeout 60 opkg update && timeout 90 opkg download tailscale ||
+            fail "Cannot download a matching firmware-feed package."
+        set -- tailscale_*.ipk
+        [ "$#" -eq 1 ] && [ -s "$1" ] || fail "Expected one Tailscale IPK."
+        tar -xzOf "$1" ./control.tar.gz > control.tgz
+        tar -xzOf control.tgz ./control > control
+        grep -Fxq "Package: tailscale" control && grep -Fxq "Version: $installed" control ||
+            fail "Downloaded package differs from the installed version ($installed)."
+        tar -xzOf "$1" ./data.tar.gz > data.tgz
+        tar -xzOf data.tgz ./etc/init.d/tailscale > "$lock/native-init"
+        native_init_ok "$lock/native-init" || fail "Package contains no usable native Tailscale init script."
+        chmod 755 "$lock/native-init"
+    )
+}
 
 packages=$(opkg list-installed) || fail "Cannot read installed packages."
 [ -n "$packages" ] || fail "Empty package inventory."
 if printf '%s\n' "$packages" | grep -Eq '^tailscale(d)?[[:space:]]'; then
-    echo "SKIPPED: native Tailscale package installed. No legacy cleanup performed."
+    if [ -f "$init" ] && grep -Fq "$marker" "$init"; then
+        destination=$(readlink -f "$init")
+        case "$destination" in /etc/init.d/tailscale|/usr/local/etc/init.d/tailscale) ;; *) fail "Unexpected init target: $destination" ;; esac
+        stage_mixed_init
+        staged=$(mktemp "${destination}.XXXXXX")
+        cp "$lock/native-init" "$staged" && chmod 755 "$staged" || { rm -f "$staged"; fail "Cannot stage native init."; }
+        cp -pL "$init" /etc/tailscale-rms-legacy.init || { rm -f "$staged"; fail "Cannot back up legacy init."; }
+        if ! timeout 20 "$init" stop && pidof tailscaled >/dev/null; then
+            rm -f "$staged"; fail "Legacy daemon still running."
+        fi
+        if pidof tailscaled >/dev/null; then
+            rm -f "$staged"; fail "Daemon is still active. Check service status before retrying."
+        fi
+        mv -f "$staged" "$destination"
+        echo "REPAIRED: native startup script restored. Run the RMS installer to enable and start Tailscale."
+    else
+        echo "SKIPPED: native package installed, no recognised legacy init."
+    fi
     exit 0
 fi
 
-init=/etc/init.d/tailscale
-marker=adyanth/openwrt-tailscale-enabler
 if [ -e "$init" ] || [ -L "$init" ]; then
     [ -f "$init" ] && [ ! -L "$init" ] && grep -Fq "$marker" "$init" ||
         fail "Unrecognised Tailscale init script. Left intact."
