@@ -28,9 +28,15 @@ if ! command -v timeout >/dev/null; then
     )
 fi
 command -v jsonfilter >/dev/null || die "RutOS jsonfilter is required."
+# Local RutOS CLI versions return either an HTTP envelope or the body.
+local_api() (
+    raw=$(timeout "$1" /sbin/api "$2" "$3" ${4+"$4"}) || exit 1
+    body=$(jsonfilter -s "$raw" -e '@.http_body' 2>/dev/null) || body=
+    printf '%s\n' "${body:-$raw}"
+)
 api_call() {
     seconds=$1; shift
-    reply=$(timeout "$seconds" /sbin/api "$@") || die "$2 failed or timed out."
+    reply=$(local_api "$seconds" "$@") || die "$2 failed or timed out."
     [ "$(jsonfilter -s "$reply" -e '@.success')" = true ] || die "$2 rejected the request: $reply"
 }
 
@@ -57,19 +63,25 @@ if [ -s "$plan" ]; then
     read -r phase original_boot before target < "$plan"
     [ "$phase" != submitted ] || [ "$boot" != "$original_boot" ] || die "Upgrade already submitted. Run stage 3 to check the result."
 fi
-api_call 20 GET /firmware/device/status
-current=$(field version)
-before=$(version_number "$current") || die "Invalid current firmware: $current"
-api_call 60 GET /firmware/device/updates/status
-stable=$(field device.stable_version)
-target=$before
-if [ "$stable" != newest ]; then
-    candidate=$(version_number "$stable") || die "Invalid stable firmware: $stable"
-    if awk -v a="$before" -v b="$candidate" 'BEGIN {
-        split(a,x,/[.]/); split(b,y,/[.]/)
-        for(i=1;i<=5;i++) if(x[i]+0!=y[i]+0) exit !(y[i]+0>x[i]+0)
-        exit 1
-    }'; then target=$candidate; fi
+current=$(cat /etc/version)
+before=$(version_number "$current") || die "Invalid installed firmware: $current"
+ready_phase=ready
+if [ "$current" = RUTX_R_00.07.04.2 ] && grep -q '^RUTX11 ' /tmp/sysinfo/model; then
+    stable=RUTX_R_00.07.26.3
+    target=$(version_number "$stable")
+    ready_phase=rms
+else
+    api_call 60 get /firmware/device/updates/status
+    stable=$(field device.stable_version)
+    target=$before
+    if [ "$stable" != newest ]; then
+        candidate=$(version_number "$stable") || die "Invalid stable firmware: $stable"
+        if awk -v a="$before" -v b="$candidate" 'BEGIN {
+            split(a,x,/[.]/); split(b,y,/[.]/)
+            for(i=1;i<=5;i++) if(x[i]+0!=y[i]+0) exit !(y[i]+0>x[i]+0)
+            exit 1
+        }'; then target=$candidate; fi
+    fi
 fi
 original_boot=$boot
 save_plan checking
@@ -85,9 +97,7 @@ for f do
     [ ! -s "$f" ] || grep -Fqx "${f#/}" "$lock/backup-list" || grep -Fqx "$f" "$lock/backup-list" ||
         die "Keep settings backup is missing $f"
 done
-save_plan ready
+save_plan "$ready_phase"
+if [ "$ready_phase" = rms ]; then echo "Use RMS Update firmware with Keep all settings and target $stable, then run stage 3."; fi
 echo "READY: installed $current, stable $stable. Backup list verified."
 outcome=0
-
-
-
