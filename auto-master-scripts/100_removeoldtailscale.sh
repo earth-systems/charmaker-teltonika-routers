@@ -5,7 +5,6 @@ umask 077
 fail() { echo "ERROR: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail "Run as root."
 for cmd in opkg uci pidof awk ip; do command -v "$cmd" >/dev/null || fail "Missing $cmd"; done
-[ -s /etc/openwrt_release ] || [ -s /etc/openwrt_version ] || fail "Expected RutOS/OpenWrt."
 lock=/tmp/rms-tailscale.lock
 mkdir "$lock" || fail "Another RMS Tailscale task is active or its lock remains."
 trap 'rm -f "$lock/inventory" "$lock/pkgs" "$lock/keep"; rmdir "$lock"' EXIT
