@@ -73,14 +73,23 @@ esac
 echo "Firmware verified: $current"
 init=/etc/init.d/tailscale
 old=/etc/config/tailscaled.state
-# Only advertise a directly connected Charmaker LAN. Fail before changing services.
-route=$(ip -4 route show dev br-lan | awk '
-    $1 ~ /^172\.20\.[0-9]+\.0\/24$/ && $0 !~ / via / { print $1 }')
-[ -n "$route" ] && [ "$(echo "$route" | wc -l)" -eq 1 ] ||
-    die "Expected one directly connected 172.20.x.0/24 on br-lan."
-
-[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] ||
-    die "IPv4 forwarding is disabled. Enable it on this subnet router before deployment."
+# Use the running logical LAN device, falling back to the standard bridge.
+lan_dev=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null || :)
+lan_dev=${lan_dev:-br-lan}
+route=
+routing_issue=
+if candidates=$(ip -4 route show dev "$lan_dev"); then
+    route=$(printf '%s\n' "$candidates" | awk '
+        $1 ~ /^172\.20\.[0-9]+\.0\/24$/ && $0 !~ / via / {seen[$1]=1}
+        END {for (r in seen) {n++; candidate=r}; if (n==1) print candidate}')
+fi
+if [ -z "$route" ]; then
+    routing_issue="Expected one directly connected 172.20.x.0/24 on $lan_dev."
+elif [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 1 ]; then
+    routing_issue="IPv4 forwarding is disabled."
+    route=
+fi
+[ -z "$routing_issue" ] || echo "WARNING: $routing_issue Continuing Tailscale recovery."
 
 # The official bundle supplies its own TLS dependencies. Repair a missing CA
 # bundle or kernel TUN driver from the router's firmware-matched feed.
@@ -224,14 +233,16 @@ if [ -s "$old" ] && [ ! -s "$state" ]; then
     if id tailscale >/dev/null 2>&1; then chown tailscale "$state.rms-new"; fi
     mv "$state.rms-new" "$state"
 fi
-echo "Enabling Tailscale and advertising $route"
+echo "Enabling Tailscale"
 # Avoid restarting a healthy router on every RMS run. Preserve other native routes.
 configured=$(uci -q get tailscale.settings.advert_routes || :)
 changed=0
-case " $configured " in
-    *" $route "*) ;;
-    *) uci add_list "tailscale.settings.advert_routes=$route"; changed=1 ;;
-esac
+if [ -n "$route" ]; then
+    case " $configured " in
+        *" $route "*) ;;
+        *) uci add_list "tailscale.settings.advert_routes=$route"; changed=1 ;;
+    esac
+fi
 if [ "$(uci -q get tailscale.settings.enabled || :)" != 1 ]; then
     uci set tailscale.settings.enabled=1
     changed=1
@@ -251,7 +262,18 @@ for attempt in 1 2 3 4 5 6 7 8 9 10; do
     case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) break;; esac
     sleep 2
 done
-case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) ;; *) die "Daemon unavailable: ${mode:-unknown}";; esac
+case "$mode" in
+    Running|Stopped|NeedsLogin|NeedsMachineAuth) ;;
+    *)
+        echo "Tailscale daemon unresponsive. Restarting once."
+        timeout 30 "$init" restart
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            mode=$(backend || :)
+            case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) break ;; esac
+            sleep 2
+        done
+        case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) ;; *) die "Daemon unavailable: ${mode:-unknown}" ;; esac ;;
+esac
 repairing=0  # Native service is enabled and its daemon responds.
 # Reuse a zone that already covers tailscale0, including through a logical interface.
 ensure_zone() {
@@ -318,7 +340,9 @@ case "$mode" in
     Running|Stopped) ;;
 esac
 routes=$(uci -q get tailscale.settings.advert_routes | tr ' ' ',')
-[ -n "$routes" ] || die "The LAN route was not saved."
+if [ -n "$route" ]; then
+    case ",$routes," in *",$route,"*) ;; *) die "The LAN route was not saved." ;; esac
+fi
 result=0
 output=$(timeout "$((wait_seconds + 5))" "$cli" up --timeout="${wait_seconds}s" "$@" \
     --advertise-routes="$routes" --accept-dns=false --advertise-tags=tag:char-routers 2>&1) || result=$?
@@ -365,6 +389,10 @@ for name in tailscale tailscaled; do
     if [ "$manifests:$owned" = 1:0 ]; then rm -f "$legacy"; fi
 done
 rm -f "$backup"
+if [ -n "$routing_issue" ]; then
+    echo "PARTIAL: Tailscale running at $address. $routing_issue Existing configured advertisements: ${routes:-none}. Check LAN routing and rerun stage 3."
+    outcome=2; exit 2
+fi
 echo "OK: Tailscale $address, advertising $routes, tag:char-routers, tailnet DNS off."
 save_plan complete
 outcome=0
