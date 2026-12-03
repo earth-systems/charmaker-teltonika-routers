@@ -53,6 +53,15 @@ stage_mixed_init() {
     )
 }
 
+wait_for_shutdown() {
+    seconds=$1
+    while pidof tailscaled >/dev/null; do
+        [ "$seconds" -gt 0 ] || return 1
+        sleep 1
+        seconds=$((seconds - 1))
+    done
+}
+
 packages=$(opkg list-installed) || fail "Cannot read installed packages."
 [ -n "$packages" ] || fail "Empty package inventory."
 if printf '%s\n' "$packages" | grep -Eq '^tailscale(d)?[[:space:]]'; then
@@ -63,11 +72,23 @@ if printf '%s\n' "$packages" | grep -Eq '^tailscale(d)?[[:space:]]'; then
         staged=$(mktemp "${destination}.XXXXXX")
         cp "$lock/native-init" "$staged" && chmod 755 "$staged" || { rm -f "$staged"; fail "Cannot stage native init."; }
         cp -pL "$init" /etc/tailscale-rms-legacy.init || { rm -f "$staged"; fail "Cannot back up legacy init."; }
-        if ! timeout 20 "$init" stop && pidof tailscaled >/dev/null; then
-            rm -f "$staged"; fail "Legacy daemon still running."
-        fi
-        if pidof tailscaled >/dev/null; then
-            rm -f "$staged"; fail "Daemon is still active. Check service status before retrying."
+        echo "Stopping legacy service; allowing up to 15 seconds for daemon exit."
+        timeout 20 "$init" stop || echo "Checking processes after service stop."
+        if ! wait_for_shutdown 15; then
+            for pid in $(pidof tailscaled || :); do
+                exe=$(readlink "/proc/$pid/exe" || :)
+                echo "Remaining tailscaled PID $pid: ${exe:-unavailable}"
+                case "$exe" in
+                    /usr/bin/tailscaled|'/usr/bin/tailscaled (deleted)')
+                        kill -TERM "$pid" 2>/dev/null || : ;;
+                esac
+            done
+            if ! wait_for_shutdown 10; then
+                for pid in $(pidof tailscaled || :); do
+                    echo "Still running: PID $pid, executable $(readlink "/proc/$pid/exe" || echo unavailable)"
+                done
+                rm -f "$staged"; fail "Service shutdown incomplete. Original init retained."
+            fi
         fi
         mv -f "$staged" "$destination"
         echo "REPAIRED: native startup script restored. Run the RMS installer to enable and start Tailscale."
