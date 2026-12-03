@@ -348,9 +348,37 @@ routes=$(uci -q get tailscale.settings.advert_routes | tr ' ' ',')
 if [ -n "$route" ]; then
     case ",$routes," in *",$route,"*) ;; *) die "The LAN route was not saved." ;; esac
 fi
-result=0
-output=$(timeout "$((wait_seconds + 5))" "$cli" up --timeout="${wait_seconds}s" "$@" \
+run_up() {
+    result=0
+    output=$(timeout "$((wait_seconds + 5))" "$cli" up --timeout="${wait_seconds}s" "$@" \
     --advertise-routes="$routes" --accept-dns=false --advertise-tags=tag:char-routers 2>&1) || result=$?
+}
+using_key=$#
+run_up "$@"
+case "$result:$output" in
+    0:*) ;;
+    *non-default*|*nondefault*)
+        # Keep simple existing options suggested by this modem's CLI.
+        # Never evaluate generated shell text or replay authentication options.
+        suggested=$(printf '%s\n' "$output" | awk '$1=="tailscale" && $2=="up" {sub(/^[[:space:]]*tailscale[[:space:]]+up[[:space:]]*/, ""); print; exit}')
+        set -f
+        extra=0
+        for opt in $suggested; do
+            case "$opt" in
+                --auth-key=*|--authkey=*|--advertise-routes=*|--accept-dns*|--advertise-tags=*|--timeout=*) continue ;;
+                *[!a-zA-Z0-9_=.,:/+-]*) break ;;
+                --accept-routes|--accept-routes=*|--hostname=*|--netfilter-mode=*|--snat-subnet-routes=*|--stateful-filtering=*|--ssh|--ssh=*|--advertise-exit-node|--advertise-exit-node=*|--exit-node=*|--exit-node-allow-lan-access|--exit-node-allow-lan-access=*|--shields-up|--shields-up=*|--login-server=*|--operator=*) ;;
+                *) break ;;
+            esac
+            set -- "$@" "$opt"
+            extra=1
+        done
+        set +f
+        if [ "$extra" = 1 ]; then
+            echo "Retrying with existing Tailscale preferences."
+            run_up "$@"
+        fi ;;
+esac
 if [ "$result" -ne 0 ]; then
     if [ "$wait_seconds" -eq 15 ] && [ "$(backend)" = NeedsLogin ]; then
         url=$(timeout 3 "$cli" status --json | jsonfilter -e '@.AuthURL') || url=
@@ -361,10 +389,10 @@ if [ "$result" -ne 0 ]; then
                 outcome=2; exit 2 ;;
         esac
     fi
-    if [ "$#" -gt 0 ]; then
+    if [ "$using_key" -gt 0 ]; then
         # Classify the CLI response without logging credentials or login URLs.
         case "$output" in
-            *"non-default"*|*"nondefault"*) reason="Existing non-default Tailscale preferences must be supplied." ;;
+            *"non-default"*|*"nondefault"*) reason="Remaining preference flags: $(printf '%s\n' "$output" | awk '$1=="tailscale" && $2=="up" {for(i=3;i<=NF;i++){split($i,a,"="); if(a[1] ~ /^--[a-z-]+$/) printf "%s ",a[1]}}')." ;;
             *"invalid key"*|*"invalid auth"*|*"expired"*|*"already used"*) reason="Tailscale reported an invalid, expired or used credential." ;;
             *"tag"*denied*|*"not permitted"*tag*|*"not allowed"*tag*|*"invalid or not permitted"*) reason="Tailscale rejected the requested tag. Check tag:char-routers." ;;
             *"certificate"*|*"x509:"*) reason="TLS certificate validation failed. Check router time and CA certificates." ;;
@@ -413,7 +441,6 @@ fi
 echo "OK: Tailscale $address, advertising $routes, tag:char-routers, tailnet DNS off."
 save_plan complete
 outcome=0
-
 
 
 
