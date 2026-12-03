@@ -2,6 +2,7 @@
 # RMS download-and-run: pass the optional auth key in TS_AUTH_KEY.
 set -eu
 umask 077
+echo "Stage 3 recovery revision 8"
 die() { echo "ERROR: $*" >&2; exit 1; }
 job=/etc/rms-rutx-steps
 plan=$job/plan
@@ -381,15 +382,16 @@ case "$result:$output" in
 esac
 # Retry a rejected credential once, using the same deployment flags and routes.
 credential_rejected() {
-    case "$1" in
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
         *"x509:"*|*"certificate"*) return 1 ;;
-        *"invalid key"*|*"invalid auth"*|*"already used"*|*"key has expired"*|*"key is expired"*|*"key expired"*|*"expired key"*|*"expired credential"*|*"authkey expired"*) return 0 ;;
+        *"invalid key"*|*"invalid auth"*|*"already used"*|*"key has expired"*|*"key is expired"*|*"key expired"*|*"expired key"*|*"expired credential"*|*"authkey expired"*|*key*expired*|*expired*key*|*credential*expired*|*token*expired*|*key*revoked*) return 0 ;;
         *) return 1 ;;
     esac
 }
 if [ "$result" -ne 0 ] && [ "$using_key" -gt 0 ] && credential_rejected "$output"; then
-    case "$(backend || :)" in
-        NeedsLogin)
+    retry_state=$(backend || :)
+    case "$retry_state" in
+        NeedsLogin|Stopped)
             echo "Credential rejected. Clearing the Tailscale login and retrying enrolment once."
             if ! timeout 15 "$cli" logout >/dev/null 2>&1; then
                 [ "$(backend || :)" = NeedsLogin ] || die "Cannot confirm Tailscale is logged out."
@@ -398,6 +400,8 @@ if [ "$result" -ne 0 ] && [ "$using_key" -gt 0 ] && credential_rejected "$output
             if [ "$result" -ne 0 ] && credential_rejected "$output"; then
                 die "Fresh enrolment rejected. Replace TAILSCALE_AUTH_KEY in RMS with a valid key for tag:char-routers and rerun stage 3."
             fi ;;
+        NeedsMachineAuth) die "Approve the modem in Tailscale and rerun stage 3." ;;
+        *) die "Credential rejected. Recovery skipped because backend state is ${retry_state:-unknown}. No logout attempted." ;;
     esac
 fi
 if [ "$result" -ne 0 ]; then
@@ -414,7 +418,6 @@ if [ "$result" -ne 0 ]; then
         # Classify the CLI response without logging credentials or login URLs.
         case "$output" in
             *"non-default"*|*"nondefault"*) reason="Remaining preference flags: $(printf '%s\n' "$output" | awk '$1=="tailscale" && $2=="up" {for(i=3;i<=NF;i++){split($i,a,"="); if(a[1] ~ /^--[a-z-]+$/) printf "%s ",a[1]}}')." ;;
-            *"invalid key"*|*"invalid auth"*|*"expired"*|*"already used"*) reason="Tailscale reported an invalid, expired or used credential." ;;
             *"tag"*denied*|*"not permitted"*tag*|*"not allowed"*tag*|*"invalid or not permitted"*) reason="Tailscale rejected the requested tag. Check tag:char-routers." ;;
             *"certificate"*|*"x509:"*) reason="TLS certificate validation failed. Check router time and CA certificates." ;;
             *"no such host"*|*"network is unreachable"*|*"connection refused"*|*"i/o timeout"*) reason="The client reported a DNS or connectivity failure." ;;
