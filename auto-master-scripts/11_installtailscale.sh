@@ -1,5 +1,5 @@
 #!/bin/sh
-# Only installs the Tailscale Package in RutOS with the TS-AUTH key.
+# RMS download-and-run: pass the optional auth key in TS_AUTH_KEY.
 set -eu
 umask 077
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -28,15 +28,12 @@ fi
 command -v jsonfilter >/dev/null || die "RutOS jsonfilter is required."
 # Local RutOS CLI versions return either an HTTP envelope or the body.
 local_api() (
-    raw=$(timeout "$1" /sbin/api "$2" "$3" ${4+"$4"}) || exit 1
+    rc=0
+    raw=$(timeout "$1" /sbin/api "$2" "$3" ${4+"$4"}) || rc=$?
+    [ -n "$raw" ] || exit "$rc"
     body=$(jsonfilter -s "$raw" -e '@.http_body' 2>/dev/null) || body=
     printf '%s\n' "${body:-$raw}"
 )
-api_call() {
-    seconds=$1; shift
-    reply=$(local_api "$seconds" "$@") || die "$2 failed or timed out."
-    [ "$(jsonfilter -s "$reply" -e '@.success')" = true ] || die "$2 rejected the request: $reply"
-}
 # Use the running logical LAN device, falling back to the standard bridge.
 lan_dev=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null || :)
 lan_dev=${lan_dev:-br-lan}
@@ -58,28 +55,56 @@ init=/etc/init.d/tailscale
 if [ -f "$init" ] && grep -Fq 'adyanth/openwrt-tailscale-enabler' "$init"; then
     die "Legacy init detected. Run the separate legacy cleanup first."
 fi
-# RMS can reconnect while RutOS is still restoring packages.
-deadline=$(( $(date +%s) + 120 ))
+native_ready() {
+    [ -x "$init" ] && uci -q get tailscale.settings >/dev/null || return 1
+    for dir in /usr/sbin /usr/local/usr/sbin; do
+        [ -x "$dir/tailscale" ] && [ -x "$dir/tailscaled" ] && return 0
+    done
+    return 1
+}
+submitted=0
+previous=
+deadline=$(( $(date +%s) + 180 ))
 while :; do
-    row=
-    if reply=$(local_api 20 get /package_manager/all_packages/status); then
-        row=$(jsonfilter -s "$reply" -e '@.data[@.tlt_name="Tailscale"]' || :)
+    if native_ready && opkg status tailscale 2>/dev/null | grep -Eq '^Status: .* installed$'; then
+        echo "Native Tailscale package and service found."
+        break
     fi
-    status=$(jsonfilter -s "$row" -e '@.type_str' 2>/dev/null || :)
-    case "$status" in AVAILABLE|INSTALLED) break;; ERRORED|PENDING_ERRORED) die "Package Manager reports $status.";; esac
-    [ "$(date +%s)" -lt "$deadline" ] || die "Tailscale package unavailable or still busy after 120 seconds."
+    status=
+    if reply=$(local_api 20 get /package_manager/all_packages/status) && [ -n "$reply" ]; then
+        case "$(jsonfilter -s "$reply" -e '@.success' 2>/dev/null || :)" in
+            false) die "Package catalogue request rejected: $reply" ;;
+            true)
+                row=$(jsonfilter -s "$reply" -e '@.data[@.tlt_name="Tailscale"]' 2>/dev/null || :)
+                status=$(jsonfilter -s "$row" -e '@.type_str' 2>/dev/null || :)
+                detail=${status:-"No Tailscale status in package catalogue"} ;;
+            *) detail="Unrecognised package catalogue response" ;;
+        esac
+    else
+        detail="Package catalogue read failed or returned no data"
+    fi
+    if [ "$detail" != "$previous" ]; then echo "Package Manager: $detail"; previous=$detail; fi
+    case "$status" in
+        INSTALLED) if native_ready; then break; fi ;;
+        ERRORED|PENDING_ERRORED) die "Tailscale package state: $status. Inspect RutOS Package Manager." ;;
+        AVAILABLE)
+            if [ "$submitted" = 0 ]; then
+                pkg=$(jsonfilter -s "$row" -e '@.package')
+                case "$pkg" in ''|*[!a-zA-Z0-9_.-]*) die "Invalid package ID." ;; esac
+                submitted=1
+                echo "Submitting one installation request for $pkg."
+                response=$(local_api 300 post /package_manager/actions/install_package "{\"data\":{\"package\":\"$pkg\"}}") || response=
+                case "$(jsonfilter -s "$response" -e '@.success' 2>/dev/null || :)" in
+                    false) die "Package installation rejected: $response" ;;
+                    true) echo "Install request accepted. Checking installed service." ;;
+                    *) echo "Install acknowledgement unavailable. Checking package state before proceeding." ;;
+                esac
+                deadline=$(( $(date +%s) + 240 ))
+            fi ;;
+    esac
+    [ "$(date +%s)" -lt "$deadline" ] || die "Tailscale service not ready. Last observation: $detail. Install requests this run: $submitted."
     sleep 5
 done
-pkg=$(jsonfilter -s "$row" -e '@.package')
-case "$pkg" in ''|*[!a-zA-Z0-9_.-]*) die "Invalid package ID.";; esac
-if [ "$status" = AVAILABLE ]; then
-    echo "Installing Tailscale via RutOS Package Manager."
-    api_call 300 post /package_manager/actions/install_package "{\"data\":{\"package\":\"$pkg\"}}"
-    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        [ -x "$init" ] && uci -q get tailscale.settings >/dev/null && break
-        sleep 5
-    done
-fi
 [ -x "$init" ] && uci -q get tailscale.settings >/dev/null || die "Native Tailscale service missing."
 # The legacy binaries live in /usr/bin. Use the packaged CLI explicitly.
 cli=/usr/sbin/tailscale
