@@ -361,7 +361,19 @@ if [ "$result" -ne 0 ]; then
                 outcome=2; exit 2 ;;
         esac
     fi
-    if [ "$#" -gt 0 ]; then die "Auth-key enrolment failed ($result). Check key validity and tag authorisation."; fi
+    if [ "$#" -gt 0 ]; then
+        # Classify the CLI response without logging credentials or login URLs.
+        case "$output" in
+            *"non-default"*|*"nondefault"*) reason="Existing non-default Tailscale preferences must be supplied." ;;
+            *"invalid key"*|*"invalid auth"*|*"expired"*|*"already used"*) reason="Tailscale reported an invalid, expired or used credential." ;;
+            *"tag"*denied*|*"not permitted"*tag*|*"not allowed"*tag*|*"invalid or not permitted"*) reason="Tailscale rejected the requested tag. Check tag:char-routers." ;;
+            *"certificate"*|*"x509:"*) reason="TLS certificate validation failed. Check router time and CA certificates." ;;
+            *"no such host"*|*"network is unreachable"*|*"connection refused"*|*"i/o timeout"*) reason="The client reported a DNS or connectivity failure." ;;
+            *"unknown flag"*|*"flag provided but not defined"*) reason="The installed CLI rejected a command-line option." ;;
+            *) reason="Unrecognised CLI error. Check tailscaled logs locally for the cause." ;;
+        esac
+        die "Tailscale up exited $result. $reason"
+    fi
     die "Tailscale up failed ($result): $output"
 fi
 [ "$(backend)" = Running ] || die "Tailscale is not running."
