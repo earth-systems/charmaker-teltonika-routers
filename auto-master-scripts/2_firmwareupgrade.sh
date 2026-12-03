@@ -10,7 +10,8 @@ mkdir "$lock" || die "Another deployment is running or the lock is stale."
 outcome=1
 finish() {
     trap - EXIT
-    rm -f "$lock/auth-key" "$lock/backup-list" || outcome=1
+    if [ "${retain_image:-0}" = 1 ]; then exit "$outcome"; fi
+    rm -f "$lock/firmware.bin" "$lock/auth-key" "$lock/backup-list" || outcome=1
     rmdir "$lock" || outcome=1
     exit "$outcome"
 }
@@ -28,9 +29,15 @@ if ! command -v timeout >/dev/null; then
     )
 fi
 command -v jsonfilter >/dev/null || die "RutOS jsonfilter is required."
+# Local RutOS CLI versions return either an HTTP envelope or the body.
+local_api() (
+    raw=$(timeout "$1" /sbin/api "$2" "$3" ${4+"$4"}) || exit 1
+    body=$(jsonfilter -s "$raw" -e '@.http_body' 2>/dev/null) || body=
+    printf '%s\n' "${body:-$raw}"
+)
 api_call() {
     seconds=$1; shift
-    reply=$(timeout "$seconds" /sbin/api "$@") || die "$2 failed or timed out."
+    reply=$(local_api "$seconds" "$@") || die "$2 failed or timed out."
     [ "$(jsonfilter -s "$reply" -e '@.success')" = true ] || die "$2 rejected the request: $reply"
 }
 
@@ -50,48 +57,76 @@ save_plan() {
     printf '%s %s %s %s\n' "$1" "$original_boot" "$before" "$target" > "$plan.new"
     mv "$plan.new" "$plan"
 }
-# Only advertise a directly connected Charmaker LAN. Fail before changing services.
-route=$(ip -4 route show dev br-lan | awk '
-    $1 ~ /^172\.20\.[0-9]+\.0\/24$/ && $0 !~ / via / { print $1 }')
-[ -n "$route" ] && [ "$(echo "$route" | wc -l)" -eq 1 ] ||
-    die "Expected one directly connected 172.20.x.0/24 on br-lan."
-
-[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] ||
-    die "IPv4 forwarding is disabled. Enable it on this subnet router before deployment."
-
-mkdir -p "$job"
-if [ -s "$plan" ]; then
-    read -r phase original_boot before target < "$plan"
-    [ "$phase" != submitted ] || [ "$boot" != "$original_boot" ] || die "Upgrade already submitted. Run stage 3 to check the result."
+[ -s "$plan" ] || die "Stage 1 has not prepared this router."
+read -r phase original_boot before target < "$plan"
+current=$(cat /etc/version)
+installed=$(version_number "$current") || die "Invalid installed firmware: $current"
+case "$phase" in
+    rms) ;;
+    submitted) die "Upgrade already submitted. Run stage 3 after reconnect before retrying." ;;
+    skipped|complete) [ "$installed" = "$target" ] || die "Firmware changed. Run stage 1."
+        echo "Firmware stage already completed."; outcome=0; exit 0 ;;
+    ready) ;;
+    *) die "Pre-firmware checks incomplete. Run stage 1." ;;
+esac
+[ "$boot" = "$original_boot" ] && [ "$installed" = "$before" ] || die "Router changed since stage 1. Rerun stage 1."
+if [ "$phase" = rms ]; then
+    [ "$current" = RUTX_R_00.07.04.2 ] && grep -q '^RUTX11 ' /tmp/sysinfo/model &&
+        [ "$target" = "$(version_number RUTX_R_00.07.26.3)" ] ||
+        die "Firmware plan does not match the supported RUTX11 upgrade."
+    image=$lock/firmware.bin
+    url=https://firmware.teltonika-networks.com/7.26.3/RUTX/RUTX_R_00.07.26.3_WEBUI.bin
+    echo "Downloading RUTX11 stable firmware 7.26.3."
+    curl --fail --location --proto '=https' --proto-redir '=https' --max-time 600 -o "$image" "$url" ||
+        die "Firmware download failed."
+    digest=$(md5sum "$image") || die "Cannot checksum image."
+    [ "${digest%% *}" = a05538c11cb72f1642ca1f9b38d1a45d ] || die "Firmware checksum mismatch."
+    sysupgrade -T "$image" || die "RutOS image validation failed."
+    save_plan submitted
+    sync
+    echo "Starting sysupgrade with settings retained. Expect RMS to disconnect."
+    retain_image=1
+    sysupgrade "$image" || { retain_image=0; die "Upgrade returned an error. Inspect RMS before retrying."; }
+    outcome=0
+    exit 0
 fi
-api_call 20 GET /firmware/device/status
-current=$(field version)
-before=$(version_number "$current") || die "Invalid current firmware: $current"
-api_call 60 GET /firmware/device/updates/status
-stable=$(field device.stable_version)
-target=$before
-if [ "$stable" != newest ]; then
-    candidate=$(version_number "$stable") || die "Invalid stable firmware: $stable"
-    if awk -v a="$before" -v b="$candidate" 'BEGIN {
-        split(a,x,/[.]/); split(b,y,/[.]/)
-        for(i=1;i<=5;i++) if(x[i]+0!=y[i]+0) exit !(y[i]+0>x[i]+0)
-        exit 1
-    }'; then target=$candidate; fi
+if [ "$target" = "$before" ]; then
+    save_plan skipped
+    echo "CURRENT: no flash or reboot required. Run stage 3 now."
+    outcome=0; exit 0
 fi
-original_boot=$boot
-save_plan checking
-identity=$(uci -q get tailscale.settings.state_file || echo /etc/tailscale/tailscaled.state)
-case "$identity" in /etc/*) ;; *) die "Unexpected identity path: $identity";; esac
-set -- "$plan" "$identity" /etc/config/tailscaled.state /etc/config/tailscale
-for f do
-    [ ! -s "$f" ] || grep -Fqx "$f" /etc/sysupgrade.conf 2>/dev/null ||
-        printf '\n%s\n' "$f" >> /etc/sysupgrade.conf
+echo "Downloading stable firmware $target for this router."
+api_call 60 post /firmware/actions/fota_download '{"data":{"type":"stable"}}'
+# Confirm the image independently of the download progress counter.
+# Only a verified image matching the FOTA target can pass this loop.
+deadline=$(( $(date +%s) + 600 ))
+verified=0
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    pct=
+    if reply=$(local_api 15 get /firmware/device/progress/status); then
+        pct=$(field percents || :)
+    fi
+    case "$pct" in 100|100%|0|''|0%) ;; *) sleep 5; continue;; esac
+    if reply=$(local_api 30 post /firmware/actions/verify) &&
+       [ "$(jsonfilter -s "$reply" -e '@.success')" = true ] &&
+       [ "$(version_number "$(field fw_version)")" = "$target" ]; then
+        for flag in valid hw_support authorized newer allow_backup; do
+            case "$(field "$flag")" in 1|true) ;; *) die "Firmware verification failed: $flag";; esac
+        done
+        verified=1; break
+    fi
+    sleep 5
 done
-timeout 40 sysupgrade -l > "$lock/backup-list" || die "Cannot list firmware backup."
-for f do
-    [ ! -s "$f" ] || grep -Fqx "${f#/}" "$lock/backup-list" || grep -Fqx "$f" "$lock/backup-list" ||
-        die "Keep settings backup is missing $f"
-done
-save_plan ready
-echo "READY: installed $current, stable $stable, LAN $route. Backup list verified."
-outcome=0
+[ "$verified" = 1 ] || die "The expected firmware image was not verified within 10 minutes."
+
+save_plan submitted
+sync
+echo "Submitting verified stable firmware with Keep settings. Run stage 3 after RMS reconnects."
+if ! reply=$(local_api 45 post /firmware/actions/upgrade '{"data":{"keep_settings":"1"}}'); then
+    die "Submission outcome unknown. Check RMS firmware and reboot status before retrying."
+fi
+case "$(jsonfilter -s "$reply" -e '@.success' || :)" in
+    true) echo "SUBMITTED: stage 3 verifies the reboot and firmware."; outcome=0 ;;
+    false) save_plan ready; die "RutOS rejected the upgrade: $reply" ;;
+    *) die "Unknown upgrade response. Check router status before retrying." ;;
+esac
