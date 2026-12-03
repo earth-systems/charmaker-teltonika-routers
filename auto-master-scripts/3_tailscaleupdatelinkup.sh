@@ -34,9 +34,15 @@ if ! command -v timeout >/dev/null; then
     )
 fi
 command -v jsonfilter >/dev/null || die "RutOS jsonfilter is required."
+# Local RutOS CLI versions return either an HTTP envelope or the body.
+local_api() (
+    raw=$(timeout "$1" /sbin/api "$2" "$3" ${4+"$4"}) || exit 1
+    body=$(jsonfilter -s "$raw" -e '@.http_body' 2>/dev/null) || body=
+    printf '%s\n' "${body:-$raw}"
+)
 api_call() {
     seconds=$1; shift
-    reply=$(timeout "$seconds" /sbin/api "$@") || die "$2 failed or timed out."
+    reply=$(local_api "$seconds" "$@") || die "$2 failed or timed out."
     [ "$(jsonfilter -s "$reply" -e '@.success')" = true ] || die "$2 rejected the request: $reply"
 }
 
@@ -58,11 +64,10 @@ save_plan() {
 }
 [ -s "$plan" ] || die "Stage 1 has not prepared this router."
 read -r phase original_boot before target < "$plan"
-api_call 20 GET /firmware/device/status
-current=$(field version)
+current=$(cat /etc/version)
 installed=$(version_number "$current") || die "Invalid installed firmware: $current"
 case "$phase" in
-    submitted)
+    submitted|rms)
         if [ "$boot" = "$original_boot" ]; then
             echo "WAITING: firmware reboot has not completed."; outcome=3; exit 3
         fi ;;
@@ -114,7 +119,7 @@ fi
 deadline=$(( $(date +%s) + 120 ))
 while :; do
     row=
-    if reply=$(timeout 20 /sbin/api GET /package_manager/all_packages/status); then
+    if reply=$(local_api 20 get /package_manager/all_packages/status); then
         row=$(jsonfilter -s "$reply" -e '@.data[@.tlt_name="Tailscale"]' || :)
     fi
     status=$(jsonfilter -s "$row" -e '@.type_str' 2>/dev/null || :)
@@ -208,7 +213,7 @@ fi
 if [ -n "$action" ]; then
     echo "RutOS $action: $pkg"
     # Restore the old service if installation fails before the native init is in place.
-    if ! (api_call 300 POST "/package_manager/actions/$action" "{\"data\":{\"package\":\"$pkg\"}}"); then
+    if ! (api_call 300 post "/package_manager/actions/$action" "{\"data\":{\"package\":\"$pkg\"}}"); then
         if [ -f "$backup" ] && [ ! -e "$init" ]; then
             mv "$backup" "$init"; "$init" enable; timeout 20 "$init" start
         fi
@@ -396,3 +401,6 @@ fi
 echo "OK: Tailscale $address, advertising $routes, tag:char-routers, tailnet DNS off."
 save_plan complete
 outcome=0
+
+
+
