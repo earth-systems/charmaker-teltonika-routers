@@ -50,14 +50,7 @@ save_plan() {
     printf '%s %s %s %s\n' "$1" "$original_boot" "$before" "$target" > "$plan.new"
     mv "$plan.new" "$plan"
 }
-# Only advertise a directly connected Charmaker LAN. Fail before changing services.
-route=$(ip -4 route show dev br-lan | awk '
-    $1 ~ /^172\.20\.[0-9]+\.0\/24$/ && $0 !~ / via / { print $1 }')
-[ -n "$route" ] && [ "$(echo "$route" | wc -l)" -eq 1 ] ||
-    die "Expected one directly connected 172.20.x.0/24 on br-lan."
-
-[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] ||
-    die "IPv4 forwarding is disabled. Enable it on this subnet router before deployment."
+# Stage 3 checks subnet routing after firmware verification.
 
 mkdir -p "$job"
 if [ -s "$plan" ]; then
@@ -93,5 +86,8 @@ for f do
         die "Keep settings backup is missing $f"
 done
 save_plan ready
-echo "READY: installed $current, stable $stable, LAN $route. Backup list verified."
+echo "READY: installed $current, stable $stable. Backup list verified."
 outcome=0
+
+
+
