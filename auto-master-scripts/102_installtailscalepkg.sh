@@ -53,6 +53,11 @@ native_ready() {
     return 1
 }
 [ -x /sbin/api ] && command -v jsonfilter >/dev/null || die "RutOS Package Manager API unavailable."
+# The native service redirects stderr here, including during package installation.
+ensure_runtime_dir() {
+    mkdir -p /var/run/tailscale || die "Cannot create /var/run/tailscale."
+}
+ensure_runtime_dir
 submitted=0
 deadline=$(( $(date +%s) + 240 ))
 while :; do
@@ -84,6 +89,7 @@ case " $configured " in
 esac
 uci set tailscale.settings.enabled=1
 uci commit tailscale
+ensure_runtime_dir
 "$init" enable
 timeout 30 "$init" start
 backend() {
