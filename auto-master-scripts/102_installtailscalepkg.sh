@@ -1,20 +1,18 @@
 #!/bin/sh
-# Standalone RutOS Package Manager install. Run as root from RMS.
+# RMS download-and-run: pass the optional auth key in TS_AUTH_KEY.
 set -eu
-set +x
 umask 077
 die() { echo "ERROR: $*" >&2; exit 1; }
-[ "$(id -u)" = 0 ] || die "Run as root."
-key=${TS_AUTH_KEY:-}
-case "$key" in
-    tskey-client-*) key="${key}?ephemeral=false" ;;
-    tskey-auth-*) echo "Using the ephemeral setting selected when the auth key was created." ;;
-    *) die "Set TS_AUTH_KEY to a Tailscale auth key or OAuth client secret." ;;
-esac
-unset TS_AUTH_KEY
 lock=/tmp/rms-tailscale.lock
-mkdir "$lock" || die "Another RMS Tailscale task holds the lock."
-trap 'rm -f "$lock/auth-key"; rmdir "$lock"' EXIT
+mkdir "$lock" || die "Another deployment is running or the lock is stale."
+outcome=1
+finish() {
+    trap - EXIT
+    rm -f "$lock/auth-key" || outcome=1
+    rmdir "$lock" || outcome=1
+    exit "$outcome"
+}
+trap finish EXIT
 trap 'exit 1' HUP INT TERM
 # Some RutOS BusyBox builds omit the timeout applet.
 if ! command -v timeout >/dev/null; then
@@ -27,7 +25,7 @@ if ! command -v timeout >/dev/null; then
         exit "$result"
     )
 fi
-
+command -v jsonfilter >/dev/null || die "RutOS jsonfilter is required."
 # Local RutOS CLI versions return either an HTTP envelope or the body.
 local_api() (
     rc=0
@@ -39,107 +37,198 @@ local_api() (
 # Use the running logical LAN device, falling back to the standard bridge.
 lan_dev=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null || :)
 lan_dev=${lan_dev:-br-lan}
-routes_output=$(ip -4 route show dev "$lan_dev") || die "Cannot read LAN routes."
-route=$(printf '%s\n' "$routes_output" | awk '$1 ~ /^172\.20\.[0-9]+\.0\/24$/ && $0 !~ / via / {seen[$1]=1} END {for (r in seen) {n++; subnet=r}; if (n==1) print subnet}')
-[ -n "$route" ] || die "Expected one directly connected 172.20.x.0/24 on $lan_dev."
-[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || die "IPv4 forwarding is disabled."
-echo "LAN subnet: $route"
+route=
+routing_issue=
+if candidates=$(ip -4 route show dev "$lan_dev"); then
+    route=$(printf '%s\n' "$candidates" | awk '
+        $1 ~ /^172\.20\.[0-9]+\.0\/24$/ && $0 !~ / via / {seen[$1]=1}
+        END {for (r in seen) {n++; candidate=r}; if (n==1) print candidate}')
+fi
+if [ -z "$route" ]; then
+    routing_issue="Expected one directly connected 172.20.x.0/24 on $lan_dev."
+elif [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 1 ]; then
+    routing_issue="IPv4 forwarding is disabled."
+    route=
+fi
+[ -z "$routing_issue" ] || echo "WARNING: $routing_issue Continuing Tailscale recovery."
 init=/etc/init.d/tailscale
+if [ -f "$init" ] && grep -Fq 'adyanth/openwrt-tailscale-enabler' "$init"; then
+    die "Legacy init detected. Run the separate legacy cleanup first."
+fi
 native_ready() {
     [ -x "$init" ] && uci -q get tailscale.settings >/dev/null || return 1
-    for dir in /usr/sbin /usr/local/usr/sbin /usr/bin /usr/local/usr/bin; do
-        if [ -x "$dir/tailscale" ]; then cli=$dir/tailscale; return 0; fi
+    for dir in /usr/sbin /usr/local/usr/sbin; do
+        [ -x "$dir/tailscale" ] && [ -x "$dir/tailscaled" ] && return 0
     done
     return 1
 }
-[ -x /sbin/api ] && command -v jsonfilter >/dev/null || die "RutOS Package Manager API unavailable."
-# The native service redirects stderr here, including during package installation.
-ensure_runtime_dir() {
-    mkdir -p /var/run/tailscale || die "Cannot create /var/run/tailscale."
-}
-ensure_runtime_dir
 submitted=0
-deadline=$(( $(date +%s) + 240 ))
+previous=
+deadline=$(( $(date +%s) + 180 ))
 while :; do
-    reply=$(local_api 20 get /package_manager/all_packages/status) || die "Cannot read Package Manager catalogue."
-    row=$(jsonfilter -s "$reply" -e '@.data[@.tlt_name="Tailscale"]') || die "Tailscale is unavailable in Package Manager."
-    status=$(jsonfilter -s "$row" -e '@.type_str') || die "Missing Tailscale package status."
+    if native_ready && opkg status tailscale 2>/dev/null | grep -Eq '^Status: .* installed$'; then
+        echo "Native Tailscale package and service found."
+        break
+    fi
+    status=
+    if reply=$(local_api 20 get /package_manager/all_packages/status) && [ -n "$reply" ]; then
+        case "$(jsonfilter -s "$reply" -e '@.success' 2>/dev/null || :)" in
+            false) die "Package catalogue request rejected: $reply" ;;
+            true)
+                row=$(jsonfilter -s "$reply" -e '@.data[@.tlt_name="Tailscale"]' 2>/dev/null || :)
+                status=$(jsonfilter -s "$row" -e '@.type_str' 2>/dev/null || :)
+                detail=${status:-"No Tailscale status in package catalogue"} ;;
+            *) detail="Unrecognised package catalogue response" ;;
+        esac
+    else
+        detail="Package catalogue read failed or returned no data"
+    fi
+    if [ "$detail" != "$previous" ]; then echo "Package Manager: $detail"; previous=$detail; fi
     case "$status" in
         INSTALLED) if native_ready; then break; fi ;;
+        ERRORED|PENDING_ERRORED) die "Tailscale package state: $status. Inspect RutOS Package Manager." ;;
         AVAILABLE)
             if [ "$submitted" = 0 ]; then
                 pkg=$(jsonfilter -s "$row" -e '@.package')
                 case "$pkg" in ''|*[!a-zA-Z0-9_.-]*) die "Invalid package ID." ;; esac
-                echo "Installing Tailscale through RutOS Package Manager."
                 submitted=1
-                reply=$(local_api 90 post /package_manager/actions/install_package "{\"data\":{\"package\":\"$pkg\"}}") || reply=
-                if [ "$(jsonfilter -s "$reply" -e '@.success' 2>/dev/null || :)" = false ]; then
-                    die "Package Manager rejected the Tailscale installation."
-                fi
+                echo "Submitting one installation request for $pkg."
+                response=$(local_api 300 post /package_manager/actions/install_package "{\"data\":{\"package\":\"$pkg\"}}") || response=
+                case "$(jsonfilter -s "$response" -e '@.success' 2>/dev/null || :)" in
+                    false) die "Package installation rejected: $response" ;;
+                    true) echo "Install request accepted. Checking installed service." ;;
+                    *) echo "Install acknowledgement unavailable. Checking package state before proceeding." ;;
+                esac
+                deadline=$(( $(date +%s) + 240 ))
             fi ;;
-        ERRORED|PENDING_ERRORED) die "Package Manager reported $status." ;;
     esac
-    [ "$(date +%s)" -lt "$deadline" ] || die "Timed out waiting for Tailscale. Package status: $status"
+    [ "$(date +%s)" -lt "$deadline" ] || die "Tailscale service not ready. Last observation: $detail. Install requests this run: $submitted."
     sleep 5
 done
-configured=$(uci -q get tailscale.settings.advert_routes || :)
-case " $configured " in
-    *" $route "*) ;;
-    *) uci add_list "tailscale.settings.advert_routes=$route" ;;
-esac
-uci set tailscale.settings.enabled=1
-uci commit tailscale
-ensure_runtime_dir
-"$init" enable
+[ -x "$init" ] && uci -q get tailscale.settings >/dev/null || die "Native Tailscale service missing."
+# The legacy binaries live in /usr/bin. Use the packaged CLI explicitly.
+cli=/usr/sbin/tailscale
+[ -x "$cli" ] || cli=/usr/local/usr/sbin/tailscale
+[ -x "$cli" ] && [ -x "${cli%/*}/tailscaled" ] || die "Packaged client or daemon missing."
 
-backend() {
-    [ -S /var/run/tailscale/tailscaled.sock ] || return 1
-    status_json=$(timeout 5 "$cli" status --json 2>/dev/null) || :
-    [ -n "$status_json" ] || return 1
-    jsonfilter -s "$status_json" -e '@.BackendState' 2>/dev/null
-}
-wait_for_backend() {
-    deadline=$(( $(date +%s) + 45 ))
-    while [ "$(date +%s)" -lt "$deadline" ]; do
-        mode=$(backend || :)
-        case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) return 0 ;; esac
-        sleep 2
-    done
-    return 1
-}
-state=$(uci -q get tailscale.settings.state_file || :)
-case "$state" in /etc/tailscale/*) mkdir -p /etc/tailscale ;; esac
-timeout 45 "$init" start || echo "Service start returned nonzero; checking daemon."
-if ! wait_for_backend; then
-    echo "Local API unavailable; restarting the packaged service once."
-    ensure_runtime_dir
-    timeout 45 "$init" restart || echo "Service restart returned nonzero; checking daemon."
-    if ! wait_for_backend; then
-        echo "Daemon PID: $(pidof tailscaled || echo absent)"
-        echo "Default socket: $(test -S /var/run/tailscale/tailscaled.sock && echo present || echo absent)"
-        echo "TUN device: $(test -c /dev/net/tun && echo present || echo absent)"
-        echo "State file configured: ${state:-package default}"
-        if [ -s /var/run/tailscale/err ]; then
-            echo "Package error log (last 8 lines):"
-            tail -n 8 /var/run/tailscale/err | sed -E 's/tskey-[^[:space:]]+|https?:[^[:space:]]+/[redacted]/g'
-        fi
-        die "Packaged service did not reach a usable local API state."
-    fi
+state=$(uci -q get tailscale.settings.state_file || echo /etc/tailscale/tailscaled.state)
+case "$state" in /etc/*) ;; *) die "Unexpected Tailscale state location: $state";; esac
+echo "Enabling Tailscale"
+# Avoid restarting a healthy router on every RMS run. Preserve other native routes.
+configured=$(uci -q get tailscale.settings.advert_routes || :)
+changed=0
+if [ -n "$route" ]; then
+    case " $configured " in
+        *" $route "*) ;;
+        *) uci add_list "tailscale.settings.advert_routes=$route"; changed=1 ;;
+    esac
 fi
-set --
+if [ "$(uci -q get tailscale.settings.enabled || :)" != 1 ]; then
+    uci set tailscale.settings.enabled=1
+    changed=1
+fi
+"$init" enable
+if [ "$changed" = 1 ]; then
+    uci commit tailscale
+    timeout 30 "$init" restart
+elif ! timeout 5 "$init" status >/dev/null; then
+    timeout 30 "$init" start
+fi
+"$init" enabled && [ "$(uci -q get tailscale.settings.enabled)" = 1 ] ||
+    die "Tailscale is not enabled at boot."
+backend() { timeout 3 "$cli" status --json 2>/dev/null | jsonfilter -e '@.BackendState'; }
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    mode=$(backend || true)
+    case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) break;; esac
+    sleep 2
+done
 case "$mode" in
-    NeedsLogin) printf '%s' "$key" > "$lock/auth-key"; set -- "--auth-key=file:$lock/auth-key" ;;
-    Running|Stopped) ;;
-    NeedsMachineAuth) die "Approve this router in Tailscale Machines and rerun." ;;
-    *) die "Packaged daemon is unavailable." ;;
+    Running|Stopped|NeedsLogin|NeedsMachineAuth) ;;
+    *)
+        echo "Tailscale daemon unresponsive. Restarting once."
+        timeout 30 "$init" restart
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            mode=$(backend || :)
+            case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) break ;; esac
+            sleep 2
+        done
+        case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) ;; *) die "Daemon unavailable: ${mode:-unknown}" ;; esac ;;
 esac
-unset key
-routes=$(uci get tailscale.settings.advert_routes | tr ' ' ',')
-echo "Connecting and advertising $routes"
-if ! timeout 70 "$cli" up --timeout=60s "$@" --advertise-tags=tag:char-routers \
-    --advertise-routes="$routes" --accept-dns=false >/dev/null 2>&1; then
-    die "Tailscale up failed. Check credential, tag permissions and device approval."
+set --
+wait_seconds=60
+case "$mode" in
+    NeedsMachineAuth) die "Approve this router in Tailscale, then rerun." ;;
+    NeedsLogin)
+        # A blank or unsubstituted RMS variable requests browser sign-in.
+        auth_key='__TAILSCALE_AUTH_KEY__'
+        auth_key=${TS_AUTH_KEY-"$auth_key"}
+        case "$auth_key" in
+            ''|'__TAILSCALE_'AUTH_KEY__|'{TAILSCALE_'AUTH_KEY'}') die "Set TAILSCALE_AUTH_KEY in RMS for enrolment." ;;
+            tskey-auth-?*)
+                printf '%s' "$auth_key" > "$lock/auth-key"
+                set -- "--auth-key=file:$lock/auth-key" ;;
+            *) die "Invalid Tailscale auth key. Leave it blank for browser sign-in." ;;
+        esac
+        unset auth_key ;;
+    Running|Stopped) ;;
+esac
+routes=$(uci -q get tailscale.settings.advert_routes | tr ' ' ',')
+if [ -n "$route" ]; then
+    case ",$routes," in *",$route,"*) ;; *) die "The LAN route was not saved." ;; esac
 fi
-[ "$(backend)" = Running ] || die "Tailscale has not reached Running."
+run_up() {
+    result=0
+    output=$(timeout "$((wait_seconds + 5))" "$cli" up --timeout="${wait_seconds}s" "$@" \
+    --advertise-routes="$routes" --accept-dns=false --advertise-tags=tag:char-routers 2>&1) || result=$?
+}
+using_key=$#
+run_up "$@"
+case "$result:$output" in
+    0:*) ;;
+    *non-default*|*nondefault*)
+        # Keep simple existing options suggested by this modem's CLI.
+        # Never evaluate generated shell text or replay authentication options.
+        suggested=$(printf '%s\n' "$output" | awk '$1=="tailscale" && $2=="up" {sub(/^[[:space:]]*tailscale[[:space:]]+up[[:space:]]*/, ""); print; exit}')
+        set -f
+        extra=0
+        for opt in $suggested; do
+            case "$opt" in
+                --auth-key=*|--authkey=*|--advertise-routes=*|--accept-dns*|--advertise-tags=*|--timeout=*) continue ;;
+                *[!a-zA-Z0-9_=.,:/+-]*) break ;;
+                --accept-routes|--accept-routes=*|--hostname=*|--netfilter-mode=*|--snat-subnet-routes=*|--stateful-filtering=*|--ssh|--ssh=*|--advertise-exit-node|--advertise-exit-node=*|--exit-node=*|--exit-node-allow-lan-access|--exit-node-allow-lan-access=*|--shields-up|--shields-up=*|--login-server=*|--operator=*) ;;
+                *) break ;;
+            esac
+            set -- "$@" "$opt"
+            extra=1
+        done
+        set +f
+        if [ "$extra" = 1 ]; then
+            echo "Retrying with existing Tailscale preferences."
+            run_up "$@"
+        fi ;;
+esac
+if [ "$result" -ne 0 ]; then
+    die "Tailscale up failed ($result). Check the enrolment key, tag permissions and device approval."
+fi
+[ "$(backend)" = Running ] || die "Tailscale is not running."
 address=$(timeout 5 "$cli" ip -4)
-echo "OK: Tailscale $address, advertising $routes"
+printf '%s\n' "$address" | awk -F. '
+    NF == 4 && $1 == 100 && $2 ~ /^[0-9]+$/ && $2 >= 64 && $2 <= 127 &&
+    $3 ~ /^[0-9]+$/ && $3 <= 255 && $4 ~ /^[0-9]+$/ && $4 <= 255 { valid=1 }
+    END { exit !valid }' || die "Expected a Charmaker Tailscale IPv4 address (100.64.0.0/10)."
+ip link show dev tailscale0 >/dev/null || die "The tailscale0 interface is missing."
+[ -s "$state" ] || die "The native daemon has not saved its identity at $state."
+status_json=$(timeout 5 "$cli" status --json) || die "Cannot check device status."
+tags=$(jsonfilter -s "$status_json" -e '@.Self.Tags[*]' || :)
+printf '%s\n' "$tags" | grep -Fxq 'tag:char-routers' || die "Device has not confirmed tag:char-routers."
+expiry=$(jsonfilter -s "$status_json" -e '@.Self.KeyExpiry' || :)
+case "$expiry" in
+    ''|0001-01-01T00:00:00Z) echo "Tagged device: no node-key expiry date reported." ;;
+    *) echo "PARTIAL: node key expires $expiry. Select Disable key expiry for this device in Tailscale Machines."; outcome=2; exit 2 ;;
+esac
+if [ -n "$routing_issue" ]; then
+    echo "PARTIAL: Tailscale running at $address. $routing_issue Existing configured advertisements: ${routes:-none}. Check LAN routing and rerun this task."
+    outcome=2; exit 2
+fi
+echo "OK: Tailscale $address, advertising $routes, tag:char-routers, tailnet DNS off."
+outcome=0
