@@ -159,15 +159,17 @@ wait_seconds=60
 case "$mode" in
     NeedsMachineAuth) die "Approve this router in Tailscale, then rerun." ;;
     NeedsLogin)
-        # A blank or unsubstituted RMS variable requests browser sign-in.
+        # RMS passes the enrolment credential in TS_AUTH_KEY.
         auth_key='__TAILSCALE_AUTH_KEY__'
         auth_key=${TS_AUTH_KEY-"$auth_key"}
         case "$auth_key" in
             ''|'__TAILSCALE_'AUTH_KEY__|'{TAILSCALE_'AUTH_KEY'}') die "Set TAILSCALE_AUTH_KEY in RMS for enrolment." ;;
+            tskey-client-?*)
+                set -- "--auth-key=${auth_key}?ephemeral=false" ;;
             tskey-auth-?*)
                 printf '%s' "$auth_key" > "$lock/auth-key"
                 set -- "--auth-key=file:$lock/auth-key" ;;
-            *) die "Invalid Tailscale auth key. Leave it blank for browser sign-in." ;;
+            *) die "Expected a Tailscale OAuth client secret or auth key." ;;
         esac
         unset auth_key ;;
     Running|Stopped) ;;
