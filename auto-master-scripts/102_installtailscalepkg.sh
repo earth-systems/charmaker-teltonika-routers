@@ -91,16 +91,41 @@ uci set tailscale.settings.enabled=1
 uci commit tailscale
 ensure_runtime_dir
 "$init" enable
-timeout 30 "$init" start
+
 backend() {
-    status_json=$(timeout 4 "$cli" status --json 2>/dev/null) || return 1
-    jsonfilter -s "$status_json" -e '@.BackendState'
+    [ -S /var/run/tailscale/tailscaled.sock ] || return 1
+    status_json=$(timeout 5 "$cli" status --json 2>/dev/null) || :
+    [ -n "$status_json" ] || return 1
+    jsonfilter -s "$status_json" -e '@.BackendState' 2>/dev/null
 }
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    mode=$(backend || :)
-    case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) break ;; esac
-    sleep 2
-done
+wait_for_backend() {
+    deadline=$(( $(date +%s) + 45 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        mode=$(backend || :)
+        case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) return 0 ;; esac
+        sleep 2
+    done
+    return 1
+}
+state=$(uci -q get tailscale.settings.state_file || :)
+case "$state" in /etc/tailscale/*) mkdir -p /etc/tailscale ;; esac
+timeout 45 "$init" start || echo "Service start returned nonzero; checking daemon."
+if ! wait_for_backend; then
+    echo "Local API unavailable; restarting the packaged service once."
+    ensure_runtime_dir
+    timeout 45 "$init" restart || echo "Service restart returned nonzero; checking daemon."
+    if ! wait_for_backend; then
+        echo "Daemon PID: $(pidof tailscaled || echo absent)"
+        echo "Default socket: $(test -S /var/run/tailscale/tailscaled.sock && echo present || echo absent)"
+        echo "TUN device: $(test -c /dev/net/tun && echo present || echo absent)"
+        echo "State file configured: ${state:-package default}"
+        if [ -s /var/run/tailscale/err ]; then
+            echo "Package error log (last 8 lines):"
+            tail -n 8 /var/run/tailscale/err | sed -E 's/tskey-[^[:space:]]+|https?:[^[:space:]]+/[redacted]/g'
+        fi
+        die "Packaged service did not reach a usable local API state."
+    fi
+fi
 set --
 case "$mode" in
     NeedsLogin) printf '%s' "$key" > "$lock/auth-key"; set -- "--auth-key=file:$lock/auth-key" ;;
