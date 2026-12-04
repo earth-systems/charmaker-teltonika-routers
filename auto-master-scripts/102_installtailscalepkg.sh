@@ -1,5 +1,6 @@
 #!/bin/sh
-# RMS download-and-run: pass the optional auth key in TS_AUTH_KEY.
+# RMS wrapper passes TS_AUTH_KEY and TS_AUTH_CLIENT_ID.
+set +x
 set -eu
 umask 077
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -8,7 +9,7 @@ mkdir "$lock" || die "Another deployment is running or the lock is stale."
 outcome=1
 finish() {
     trap - EXIT
-    rm -f "$lock/auth-key" || outcome=1
+    rm -f "$lock/auth-key" "$lock/oauth.json" "$lock/header" "$lock/key.json" || outcome=1
     rmdir "$lock" || outcome=1
     exit "$outcome"
 }
@@ -154,22 +155,52 @@ case "$mode" in
         done
         case "$mode" in Running|Stopped|NeedsLogin|NeedsMachineAuth) ;; *) die "Daemon unavailable: ${mode:-unknown}" ;; esac ;;
 esac
+mint_enrolment_key() (
+    client_id=${TS_AUTH_CLIENT_ID:-}
+    [ -n "$client_id" ] || die "Set TAILSCALE_AUTH_KEY_CLIENTID in RMS and pass it as TS_AUTH_CLIENT_ID."
+    case "$client_id" in *[!a-zA-Z0-9_-]*) die "Invalid OAuth client ID." ;; esac
+    command -v curl >/dev/null || die "curl is required for OAuth enrolment."
+    base=https://api.tailscale.com/api/v2
+    # Supply secrets via stdin or private files, keeping them out of curl arguments.
+    code=$(printf '%s' "$auth_key" | curl -sS --connect-timeout 10 --max-time 30 \
+        -o "$lock/oauth.json" -w '%{http_code}' --data-urlencode "client_id=$client_id" \
+        --data-urlencode 'client_secret@-' -d grant_type=client_credentials "$base/oauth/token") ||
+        die "Could not reach Tailscale's OAuth endpoint."
+    [ "$code" = 200 ] || die "OAuth token exchange returned HTTP $code. Check the client ID and secret."
+    token=$(jsonfilter -i "$lock/oauth.json" -e '@.access_token') || die "Missing OAuth access token."
+    [ -n "$token" ] || die "Empty OAuth access token."
+    printf 'Authorization: Bearer %s\n' "$token" > "$lock/header"
+    unset token
+    rm -f "$lock/oauth.json"
+    code=$(curl -sS --connect-timeout 10 --max-time 30 -o "$lock/key.json" -w '%{http_code}' \
+        -H "@$lock/header" -H 'Content-Type: application/json' \
+        -d '{"expirySeconds":600,"capabilities":{"devices":{"create":{"reusable":false,"ephemeral":false,"preauthorized":false,"tags":["tag:char-routers"]}}}}' \
+        "$base/tailnet/-/keys") || die "Could not reach Tailscale's auth-key endpoint."
+    case "$code" in 200|201) ;; *) die "Auth-key creation returned HTTP $code. Check Auth Keys Write and tag:char-routers." ;; esac
+    minted=$(jsonfilter -i "$lock/key.json" -e '@.key') || die "Missing enrolment key in API response."
+    case "$minted" in tskey-auth-?*) ;; *) die "Unexpected enrolment key in API response." ;; esac
+    printf '%s' "$minted" > "$lock/auth-key"
+    rm -f "$lock/header" "$lock/key.json"
+)
 set --
 wait_seconds=60
 case "$mode" in
     NeedsMachineAuth) die "Approve this router in Tailscale, then rerun." ;;
     NeedsLogin)
-        # RMS passes the enrolment credential in TS_AUTH_KEY.
+        # Both enrolment methods feed the existing file-based CLI login.
         auth_key='__TAILSCALE_AUTH_KEY__'
         auth_key=${TS_AUTH_KEY-"$auth_key"}
         case "$auth_key" in
             ''|'__TAILSCALE_'AUTH_KEY__|'{TAILSCALE_'AUTH_KEY'}') die "Set TAILSCALE_AUTH_KEY in RMS for enrolment." ;;
             tskey-client-?*)
-                set -- "--auth-key=${auth_key}?ephemeral=false" ;;
+                echo "Requesting a single-use enrolment key for tag:char-routers."
+                unset TS_AUTH_KEY
+                mint_enrolment_key
+                set -- "--auth-key=file:$lock/auth-key" ;;
             tskey-auth-?*)
                 printf '%s' "$auth_key" > "$lock/auth-key"
                 set -- "--auth-key=file:$lock/auth-key" ;;
-            *) die "Expected a Tailscale OAuth client secret or auth key." ;;
+            *) die "Expected a Tailscale OAuth client secret or an auth key." ;;
         esac
         unset auth_key ;;
     Running|Stopped) ;;
